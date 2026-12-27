@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import re
 from collections import Counter
@@ -94,7 +95,7 @@ class BytePairTokenizer:
             for ids, freq in chunk_counts.items():
                 if len(ids) < 2:
                     continue
-                for a, b in zip(ids, ids[1:]):
+                for a, b in itertools.pairwise(ids):
                     pair_counts[(a, b)] += freq
 
             if not pair_counts:
@@ -130,7 +131,7 @@ class BytePairTokenizer:
         while len(ids) >= 2:
             # Always merge the pair with the lowest ID (earliest learned merge)
             best_pair = min(
-                zip(ids, ids[1:]),
+                itertools.pairwise(ids),
                 key=lambda p: self.merges.get(p, float("inf")),
             )
             if best_pair not in self.merges:

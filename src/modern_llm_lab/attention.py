@@ -19,13 +19,61 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     )
 
 
-class GroupedQueryAttention(nn.Module):
-    """Modern Causal Grouped-Query Attention (GQA) with RoPE and Flash SDPA.
+class KVCache:
+    """Pre-allocated per-layer KV-Cache for zero-copy autoregressive decoding."""
 
-    - n_kv_heads == n_heads -> standard Multi-Head Attention (MHA)
-    - 1 < n_kv_heads < n_heads -> Grouped-Query Attention (GQA, Llama 3 / Qwen)
-    - n_kv_heads == 1 -> Multi-Query Attention (MQA)
-    """
+    def __init__(
+        self,
+        n_layers: int,
+        batch_size: int,
+        n_kv_heads: int,
+        max_seq_len: int,
+        head_dim: int,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        self.max_seq_len = max_seq_len
+        shape = (batch_size, n_kv_heads, max_seq_len, head_dim)
+        self.k_cache = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(n_layers)]
+        self.v_cache = [torch.zeros(shape, dtype=dtype, device=device) for _ in range(n_layers)]
+        self.seq_len = 0
+
+    def update(
+        self,
+        layer_idx: int,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        start_pos: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Write new K/V slice into cache and return full [0 : start_pos + T] view."""
+        t_new = k.shape[2]
+        end_pos = start_pos + t_new
+        if end_pos > self.max_seq_len:
+            raise ValueError(
+                f"KV-Cache overflow: end_pos ({end_pos}) > max_seq_len ({self.max_seq_len})"
+            )
+        self.k_cache[layer_idx][:, :, start_pos:end_pos, :] = k
+        self.v_cache[layer_idx][:, :, start_pos:end_pos, :] = v
+        return (
+            self.k_cache[layer_idx][:, :, :end_pos, :],
+            self.v_cache[layer_idx][:, :, :end_pos, :],
+        )
+
+
+def _causal_mask_for_cache(
+    q_len: int,
+    kv_len: int,
+    start_pos: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Boolean mask (True = attend) for chunked prefill when start_pos > 0."""
+    q_pos = torch.arange(start_pos, start_pos + q_len, device=device).unsqueeze(1)
+    k_pos = torch.arange(kv_len, device=device).unsqueeze(0)
+    return k_pos <= q_pos
+
+
+class GroupedQueryAttention(nn.Module):
+    """Modern Causal Grouped-Query Attention (GQA) with RoPE, KV-Cache, and SDPA."""
 
     def __init__(
         self,
@@ -47,7 +95,6 @@ class GroupedQueryAttention(nn.Module):
         self.head_dim = d_model // n_heads
         self.n_rep = n_heads // self.n_kv_heads
 
-        # Bias-free projections (K and V are smaller when n_kv_heads < n_heads!)
         self.w_q = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
         self.w_k = nn.Linear(d_model, self.n_kv_heads * self.head_dim, bias=False)
         self.w_v = nn.Linear(d_model, self.n_kv_heads * self.head_dim, bias=False)
@@ -58,25 +105,38 @@ class GroupedQueryAttention(nn.Module):
         x: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
+        kv_cache: KVCache | None = None,
+        layer_idx: int = 0,
+        start_pos: int = 0,
     ) -> torch.Tensor:
         B, T, C = x.shape
 
-        # Project and split into heads: (B, n_heads, T, head_dim)
         q = self.w_q(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.w_k(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.w_v(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
 
-        # Rotate Q and K only (injects relative position without touching V)
+        # Rotate Q and K at their true sequence positions [start_pos : start_pos + T]
         q = apply_rotary_emb(q, cos, sin)
         k = apply_rotary_emb(k, cos, sin)
 
-        # Share each K/V head across its group of Q heads
-        k = repeat_kv(k, self.n_rep)
-        v = repeat_kv(v, self.n_rep)
+        # Store compact KV heads BEFORE repeating across Q groups (saves 4x memory!)
+        if kv_cache is not None:
+            k, v = kv_cache.update(layer_idx, k, v, start_pos=start_pos)
 
-        # Built-in fused causal attention (uses exact head_dim**-0.5 scaling)
-        out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        k_full = repeat_kv(k, self.n_rep)
+        v_full = repeat_kv(v, self.n_rep)
+        kv_len = k_full.shape[2]
 
-        # Merge heads back to (B, T, d_model) and project out
+        if kv_cache is None or (start_pos == 0 and T == kv_len):
+            # Training or initial full-prompt prefill
+            out = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=True)
+        elif T == 1:
+            # Fast single-token decode: new token can attend to all cached tokens
+            out = F.scaled_dot_product_attention(q, k_full, v_full, is_causal=False)
+        else:
+            # Chunked multi-token prefill with existing cache: bottom-right causal mask
+            mask = _causal_mask_for_cache(T, kv_len, start_pos, device=x.device)
+            out = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=mask)
+
         out = out.transpose(1, 2).contiguous().view(B, T, C)
         return self.w_o(out)

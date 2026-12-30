@@ -91,9 +91,7 @@ class ModernLLM(nn.Module):
         """Standard GPT-2/Llama init with depth-scaled residual output projections."""
         residual_std = 0.02 * (2 * self.config.n_layers) ** -0.5
         for module in self.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.normal_(module.weight, mean=0.0, std=0.02)
-            elif isinstance(module, nn.Embedding):
+            if isinstance(module, nn.Linear) or isinstance(module, nn.Embedding):
                 nn.init.normal_(module.weight, mean=0.0, std=0.02)
         for block in self.blocks:
             nn.init.normal_(block.attn.w_o.weight, mean=0.0, std=residual_std)

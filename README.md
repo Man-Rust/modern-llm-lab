@@ -46,6 +46,14 @@ A clean, modular, `pytest`-verified PyTorch implementation of modern Large Langu
 - Analytical accounting matches PyTorch parameter counts identically and reproduces **Llama-3 8B** (`8,030.26M` params, `119.66 GB` static FP32+AdamW RAM, `SDPA` rising from `7.1%` @ `T=64` to `22.2%` @ `T=8192`).
 - 80-step TinyShakespeare BPE training (`0.85M` params, gradient accumulation + cosine LR): validation perplexity dropped **`514.3 -> 159.9`** (`val_loss` `6.243 -> 5.074`) in `10.2s` (`8,047 tok/s` CPU), with verified checkpoint reload + KV-cached generation.
 
+### 5. Real GPU Ablation on Google Colab (Tesla T4, `bf16` AMP, TinyShakespeare BPE)
+Trained both unified `ModernLLM` architecture modes (`--arch llama` vs. `--arch deepseek`) for 800 steps (`16,384` tokens/step) with automatic best-validation checkpointing:
+
+| Mode | Architecture | Total / Active Params | Throughput (T4) | Best Val Loss / PPL (Step 200) | MoE `aux_loss` | Local CPU Decode (`KVCache`) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **Llama-3 Mode** | `GQA(8/2) + SwiGLU` | `4.36M / 4.36M` | **`39,497 tok/s`** | **`3.028` (`PPL 20.7`)** | — | **`197.9 tok/s`** |
+| **DeepSeek Mode** | `MLA + MoE(E=8, K=2)` | `17.28M / 6.66M` | `24,549 tok/s` | `3.030` (`PPL 20.7`) | `1.01–1.05` (no collapse) | Supported (`MLACache`) |
+
 ---
 
 ## Quickstart (`uv` + Python 3.13)
